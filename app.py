@@ -5,6 +5,7 @@ from datetime import datetime
 from pathlib import Path
 
 import openpyxl
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 import streamlit as st
 
 # Paths to local templates
@@ -325,6 +326,262 @@ def build_company_orders_excel(item: dict) -> bytes:
     return buf.getvalue()
 
 
+def _to_number(val) -> float:
+    """Safely convert Excel cell values to float."""
+    if val is None or val == "":
+        return 0.0
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def build_metal_kt_summary_excel(parsed_files: list[dict]) -> bytes:
+    """
+    Output 4 (Invoice Metal KT Summary):
+    - Left Box (Cols A-D): Invoice-wise grouping by Shipment KT (Col F),
+      summing Total Qty (Col U) and FOB Value (Col W), separated by blank rows,
+      with a Grand Total at the bottom.
+    - Right Box (Cols F-H): Single combined summary across all invoices grouped into
+      Gold (10k, 14k, 18k), Silver (10k92, s925), Platinum (pt95), and Brass (brass).
+      Skips purities and metal subtotals that do not appear in any uploaded invoice.
+    """
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Metal_KT_Summary"
+
+    # Styling definitions
+    thin_side = Side(style="thin", color="BFBFBF")
+    med_top_bottom = Border(
+        top=Side(style="thin", color="808080"),
+        bottom=Side(style="double", color="808080"),
+        left=thin_side,
+        right=thin_side,
+    )
+    cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+
+    header_fill = PatternFill(start_color="D9E1F2", end_color="D9E1F2", fill_type="solid")
+    subtotal_fill = PatternFill(start_color="F2F4F8", end_color="F2F4F8", fill_type="solid")
+    grand_fill = PatternFill(start_color="D9E1F2", end_color="D9E1F2", fill_type="solid")
+
+    header_font = Font(name="Calibri", size=11, bold=True, color="000000")
+    data_font = Font(name="Calibri", size=11, bold=False, color="000000")
+    bold_font = Font(name="Calibri", size=11, bold=True, color="000000")
+
+    qty_format = "#,##0"
+    fob_format = "#,##0.00"
+
+    # Aggregate data per invoice (Left Box) and globally across all invoices (Right Box)
+    invoice_summaries = []
+    global_kt_totals: dict[str, dict] = {}
+
+    for item in parsed_files:
+        inv_no = item["invoice_no"]
+        kt_map: dict[str, dict] = {}
+
+        for r in item["rows"]:
+            raw_kt = str(r.get("F") or "").strip()
+            if not raw_kt:
+                continue
+            norm_kt = raw_kt.lower()
+            qty = _to_number(r.get("U"))
+            fob = _to_number(r.get("W"))
+
+            if norm_kt not in kt_map:
+                kt_map[norm_kt] = {
+                    "display_kt": norm_kt.upper(),
+                    "qty": 0.0,
+                    "fob": 0.0,
+                }
+            kt_map[norm_kt]["qty"] += qty
+            kt_map[norm_kt]["fob"] += fob
+
+            if norm_kt not in global_kt_totals:
+                global_kt_totals[norm_kt] = {
+                    "display_kt": norm_kt.upper(),
+                    "qty": 0.0,
+                    "fob": 0.0,
+                }
+            global_kt_totals[norm_kt]["qty"] += qty
+            global_kt_totals[norm_kt]["fob"] += fob
+
+        if kt_map:
+            invoice_summaries.append((inv_no, list(kt_map.values())))
+
+    # ---------------- LEFT BOX (Columns A to D) ----------------
+    left_headers = ["Invoice No", "Shipment KT", "Total Qty", "FOB Value"]
+    for col_idx, text in enumerate(left_headers, start=1):
+        cell = ws.cell(1, col_idx, text)
+        cell.font = header_font
+        cell.fill = header_fill
+        cell.border = cell_border
+        cell.alignment = Alignment(
+            horizontal="right" if col_idx in (3, 4) else "center",
+            vertical="center",
+        )
+    ws.row_dimensions[1].height = 22
+
+    left_row = 2
+    for inv_idx, (inv_no, entries) in enumerate(invoice_summaries):
+        if inv_idx > 0:
+            left_row += 1  # Blank row between invoices
+
+        for entry in entries:
+            c_inv = ws.cell(left_row, 1, inv_no)
+            c_kt = ws.cell(left_row, 2, entry["display_kt"])
+            c_qty = ws.cell(left_row, 3, entry["qty"])
+            c_fob = ws.cell(left_row, 4, entry["fob"])
+
+            for c in (c_inv, c_kt, c_qty, c_fob):
+                c.font = data_font
+                c.border = cell_border
+
+            c_inv.alignment = Alignment(horizontal="center", vertical="center")
+            c_kt.alignment = Alignment(horizontal="center", vertical="center")
+            c_qty.alignment = Alignment(horizontal="right", vertical="center")
+            c_fob.alignment = Alignment(horizontal="right", vertical="center")
+
+            c_qty.number_format = qty_format
+            c_fob.number_format = fob_format
+            left_row += 1
+
+    last_left_data_row = left_row - 1
+    c_gt_lbl = ws.cell(left_row, 1, "Grand Total")
+    c_gt_blank = ws.cell(left_row, 2, "")
+    c_gt_qty = ws.cell(
+        left_row, 3, f"=SUM(C2:C{last_left_data_row})" if last_left_data_row >= 2 else 0
+    )
+    c_gt_fob = ws.cell(
+        left_row, 4, f"=SUM(D2:D{last_left_data_row})" if last_left_data_row >= 2 else 0
+    )
+
+    for c in (c_gt_lbl, c_gt_blank, c_gt_qty, c_gt_fob):
+        c.font = bold_font
+        c.fill = grand_fill
+        c.border = med_top_bottom
+
+    c_gt_lbl.alignment = Alignment(horizontal="center", vertical="center")
+    c_gt_qty.alignment = Alignment(horizontal="right", vertical="center")
+    c_gt_fob.alignment = Alignment(horizontal="right", vertical="center")
+    c_gt_qty.number_format = qty_format
+    c_gt_fob.number_format = fob_format
+
+    # ---------------- RIGHT BOX (Columns F to H) ----------------
+    right_headers = ["Metal / Purity", "Total Qty", "FOB Value"]
+    for offset, text in enumerate(right_headers):
+        col_idx = 6 + offset
+        cell = ws.cell(1, col_idx, text)
+        cell.font = header_font
+        cell.fill = header_fill
+        cell.border = cell_border
+        cell.alignment = Alignment(
+            horizontal="right" if offset in (1, 2) else "center",
+            vertical="center",
+        )
+
+    metal_groups = [
+        ("Gold Total", ["10k", "14k", "18k"]),
+        ("Silver Total", ["10k92", "s925"]),
+        ("Platinum Total", ["pt95"]),
+        ("Brass Total", ["brass"]),
+    ]
+
+    # Include any unexpected purity codes under Other Total only if encountered
+    known_purities = {p for _, purities in metal_groups for p in purities}
+    other_purities = [k for k in global_kt_totals if k not in known_purities]
+    if other_purities:
+        metal_groups.append(("Other Total", other_purities))
+
+    right_row = 2
+    subtotal_rows = []
+
+    for total_label, purities in metal_groups:
+        present_purities = [p for p in purities if p in global_kt_totals]
+        if not present_purities:
+            continue  # Skip metal groups that are completely absent across all invoices
+
+        if subtotal_rows:
+            right_row += 1  # Blank row between active metal sections
+
+        group_start_row = right_row
+        for p in present_purities:
+            info = global_kt_totals[p]
+            c_kt = ws.cell(right_row, 6, info["display_kt"])
+            c_qty = ws.cell(right_row, 7, info["qty"])
+            c_fob = ws.cell(right_row, 8, info["fob"])
+
+            for c in (c_kt, c_qty, c_fob):
+                c.font = data_font
+                c.border = cell_border
+
+            c_kt.alignment = Alignment(horizontal="center", vertical="center")
+            c_qty.alignment = Alignment(horizontal="right", vertical="center")
+            c_fob.alignment = Alignment(horizontal="right", vertical="center")
+            c_qty.number_format = qty_format
+            c_fob.number_format = fob_format
+            right_row += 1
+
+        group_end_row = right_row - 1
+
+        # Metal subtotal row (e.g., Gold Total, Silver Total, Platinum Total, Brass Total)
+        c_sub_lbl = ws.cell(right_row, 6, total_label)
+        c_sub_qty = ws.cell(right_row, 7, f"=SUM(G{group_start_row}:G{group_end_row})")
+        c_sub_fob = ws.cell(right_row, 8, f"=SUM(H{group_start_row}:H{group_end_row})")
+
+        for c in (c_sub_lbl, c_sub_qty, c_sub_fob):
+            c.font = bold_font
+            c.fill = subtotal_fill
+            c.border = cell_border
+
+        c_sub_lbl.alignment = Alignment(horizontal="center", vertical="center")
+        c_sub_qty.alignment = Alignment(horizontal="right", vertical="center")
+        c_sub_fob.alignment = Alignment(horizontal="right", vertical="center")
+        c_sub_qty.number_format = qty_format
+        c_sub_fob.number_format = fob_format
+
+        subtotal_rows.append(right_row)
+        right_row += 1
+
+    if subtotal_rows:
+        right_row += 1  # Blank row before Right Box Grand Total
+
+    qty_sum_expr = "+".join(f"G{r}" for r in subtotal_rows)
+    fob_sum_expr = "+".join(f"H{r}" for r in subtotal_rows)
+
+    c_rgt_lbl = ws.cell(right_row, 6, "Grand Total")
+    c_rgt_qty = ws.cell(right_row, 7, f"={qty_sum_expr}" if subtotal_rows else 0)
+    c_rgt_fob = ws.cell(right_row, 8, f"={fob_sum_expr}" if subtotal_rows else 0)
+
+    for c in (c_rgt_lbl, c_rgt_qty, c_rgt_fob):
+        c.font = bold_font
+        c.fill = grand_fill
+        c.border = med_top_bottom
+
+    c_rgt_lbl.alignment = Alignment(horizontal="center", vertical="center")
+    c_rgt_qty.alignment = Alignment(horizontal="right", vertical="center")
+    c_rgt_fob.alignment = Alignment(horizontal="right", vertical="center")
+    c_rgt_qty.number_format = qty_format
+    c_rgt_fob.number_format = fob_format
+
+    # Set clean column widths
+    col_widths = {
+        "A": 16,
+        "B": 16,
+        "C": 15,
+        "D": 18,
+        "E": 4,
+        "F": 18,
+        "G": 15,
+        "H": 18,
+    }
+    for col_letter, width in col_widths.items():
+        ws.column_dimensions[col_letter].width = width
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
 # ---------------- STREAMLIT UI ----------------
 st.set_page_config(page_title="Invoice Excel Converter", layout="centered")
 st.title("Invoice Excel Extractor & Formatter")
@@ -355,6 +612,7 @@ if uploaded_files and st.button("Generate ZIP Output", type="primary"):
 
     combined_bytes = build_combined_raw_excel(parsed_files)
     nz_bytes = build_newzealand_excel(parsed_files)
+    metal_summary_bytes = build_metal_kt_summary_excel(parsed_files)
 
     zip_buf = io.BytesIO()
     used_names = set()
@@ -362,6 +620,10 @@ if uploaded_files and st.button("Generate ZIP Output", type="primary"):
     with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr(f"1_Combined_Invoices_{today_str}.xlsx", combined_bytes)
         zf.writestr(f"NewZealand Shipment Details-{today_str}.xlsx", nz_bytes)
+        zf.writestr(
+            f"Metal_Summary/Invoice_Metal_KT_Summary_{today_str}.xlsx",
+            metal_summary_bytes,
+        )
 
         for idx, item in enumerate(parsed_files, start=1):
             base_label = str(item["invoice_no"] or Path(item["filename"]).stem).strip()
